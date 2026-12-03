@@ -14,7 +14,7 @@ const W="0x5eb6e233822b9B7e74b90d7096a7A20f67b9E666".toLowerCase(), TX=[{"label"
 let acct=null, P=null; const found=[];
 window.addEventListener('eip6963:announceProvider',e=>{found.push(e.detail)});
 window.dispatchEvent(new Event('eip6963:requestProvider'));
-const ethereum={request:(a)=>P.request(a)};
+const wal={request:(a)=>P.request(a)};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 document.getElementById('c').onclick=async()=>{
  window.dispatchEvent(new Event('eip6963:requestProvider')); await sleep(300);
@@ -24,16 +24,16 @@ document.getElementById('c').onclick=async()=>{
  log('Wallets seen: '+(found.map(d=>d.info.name).join(', ')||'none via EIP-6963')+(window.ethereum?' | window.ethereum present':''));
  if(!P){log('No wallet extension can reach this page. If it is open from a file, turn on "Allow access to file URLs" for Fordefi in chrome://extensions, or serve it over localhost (see the note above).');return}
  if(fd) log('Using '+fd.info.name);
- const a=await ethereum.request({method:'eth_requestAccounts'}); const ch=await ethereum.request({method:'eth_chainId'});
+ const a=await wal.request({method:'eth_requestAccounts'}); const ch=await wal.request({method:'eth_chainId'});
  acct=a[0]; log('Connected '+acct+' on chain '+parseInt(ch,16));
  if(ch!=='0x1'){log('STOP: switch the wallet to Ethereum mainnet and reconnect.');return}
  if(acct.toLowerCase()!==W){log('STOP: connected account is not the P99 Fordefi EVM wallet '+W);return}
  document.querySelectorAll('#b button')[0].disabled=false;};
 TX.forEach((t,i)=>{const b=document.createElement('button');b.textContent=t.label;b.disabled=true;
  b.onclick=async()=>{b.disabled=true;try{
-  const h=await ethereum.request({method:'eth_sendTransaction',params:[{from:acct,to:t.to,data:t.data,value:'0x0'}]});
+  const h=await wal.request({method:'eth_sendTransaction',params:[{from:acct,to:t.to,data:t.data,value:'0x0'}]});
   log(t.label+': sent https://etherscan.io/tx/'+h);
-  let r=null;while(!r){await sleep(4000);r=await ethereum.request({method:'eth_getTransactionReceipt',params:[h]})}
+  let r=null;while(!r){await sleep(4000);r=await wal.request({method:'eth_getTransactionReceipt',params:[h]})}
   if(r.status!=='0x1'){log(t.label+': FAILED on chain. Stop here.');return}
   log(t.label+': confirmed in block '+parseInt(r.blockNumber,16));b.classList.add('done');
   const nx=document.querySelectorAll('#b button')[i+1]; if(nx) nx.disabled=false; else log('All done.');
