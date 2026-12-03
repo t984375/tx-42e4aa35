@@ -14,46 +14,72 @@ details{font-size:12px;margin:4px 0 0 4px}details code{word-break:break-all}</st
 'use strict';
 const $=id=>document.getElementById(id), sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const log=m=>{$('log').textContent+=m+'\n'};
-const MAXAGE=60*60;   // seconds: older simulations are refused, ask for a rebuild
+const MAXAGE=60*60;   // seconds: a send is refused once the simulation is older than this; ask for a rebuild
 const NAMES={'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48':'USDC','0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb':'Morpho Blue','0x6566194141eefa99af43bb5aa71460ca2dc90245':'Morpho Bundler3'};
-const isAddr=x=>/^0x[0-9a-fA-F]{40}$/.test(x), isHex=x=>/^0x([0-9a-fA-F]{2})*$/.test(x);
-function stop(m){$('info').insertAdjacentHTML('beforeend','<p class="bad"></p>');$('info').lastChild.textContent='STOP: '+m;}
+const isAddr=x=>/^0x[0-9a-fA-F]{40}$/.test(x), isHex=x=>/^0x([0-9a-fA-F]{2})*$/.test(x), isQ=x=>/^0x[0-9a-fA-F]+$/.test(x);
+const okTx=t=>t&&isAddr(t.to)&&isHex(t.data)&&typeof t.label==='string'&&(t.gas===undefined||isQ(t.gas))&&(t.pre===undefined||(Array.isArray(t.pre)&&t.pre.every(c=>isAddr(c.to)&&isHex(c.data)&&isHex(c.expect)&&typeof c.why==='string')));
+function stop(m){const e=document.createElement('p');e.className='bad';e.textContent='STOP: '+m;$('info').appendChild(e);}
 async function main(){
  const frag=location.hash.slice(1);
  if(!frag){stop('no transaction data in this link.');return}
  const dg=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(frag)))).map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,16);
  let P;
  try{const s=frag.replace(/-/g,'+').replace(/_/g,'/');P=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(s+'='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0))))}catch(e){stop('the link data cannot be read.');return}
- if(P.v!==1||P.chainId!==1||!isAddr(P.from)||!Array.isArray(P.txs)||!P.txs.length||!P.txs.every(t=>isAddr(t.to)&&isHex(t.data)&&typeof t.label==='string')){stop('the link data is not a valid payload.');return}
- const age=Math.floor(Date.now()/1000)-P.simulatedAt, W=P.from.toLowerCase(), KEY='sent-'+dg;
+ if(!P||P.v!==1||P.chainId!==1||!isAddr(P.from)||!Number.isInteger(P.simulatedAt)||!Number.isInteger(P.block)||!Array.isArray(P.txs)||!P.txs.length||!P.txs.every(okTx)||(P.cleanup!==undefined&&!(Array.isArray(P.cleanup)&&P.cleanup.every(okTx)))){stop('the link data is not a valid payload.');return}
+ const W=P.from.toLowerCase(), KEY='sent-'+dg, CL=P.cleanup||[], ageNow=()=>Math.floor(Date.now()/1000)-P.simulatedAt;
  $('t').textContent=P.title; document.title=P.title;
  const I=$('info');
  const p=(h,c)=>{const e=document.createElement('p');if(c)e.className=c;e.textContent=h;I.appendChild(e);return e};
  p('Check code (must match the code in the message): ');I.lastChild.insertAdjacentHTML('beforeend','<span class="code"></span>');I.lastChild.lastChild.textContent=dg;
- p('Ethereum mainnet, from '+P.from+'. '+P.txs.length+' transactions, one per button; the next unlocks only after the previous one is mined with status 1. If any step fails, stop.');
+ p('Ethereum mainnet, from '+P.from+'. '+P.txs.length+' transactions, one per button; the next unlocks only after the previous one is mined with status 1. Before each send the page re-checks the chain, the account, the simulation age and the on-chain state the step expects. If any step fails, stop; cleanup buttons then appear.');
  const ul=document.createElement('ul');ul.className='n';(P.sim||[]).forEach(s=>{const li=document.createElement('li');li.textContent=s;ul.appendChild(li)});I.appendChild(ul);
- p('Simulated '+Math.round(age/60)+' min ago at block '+P.block+'.');
- if(age>MAXAGE){stop('the simulation is older than '+MAXAGE/60+' minutes. Ask DeFi Execution for a rebuild.');return}
- if(age<-300){stop('the simulation time is in the future; check this computer\'s clock.');return}
- const sent=JSON.parse(localStorage.getItem(KEY)||'{}');
- let prov=null, acct=null; const found=[];
+ p('Simulated '+Math.round(ageNow()/60)+' min ago at block '+P.block+'. Sends are refused after '+MAXAGE/60+' minutes.');
+ if(ageNow()>MAXAGE){stop('the simulation is older than '+MAXAGE/60+' minutes. Ask DeFi Execution for a rebuild.');return}
+ if(ageNow()<-300){stop('the simulation time is in the future; check this computer\'s clock.');return}
+ const sent=JSON.parse(localStorage.getItem(KEY)||'{}'), save=()=>localStorage.setItem(KEY,JSON.stringify(sent));
+ let prov=null, acct=null, halted=false; const found=[];
  window.addEventListener('eip6963:announceProvider',e=>found.push(e.detail));
  window.dispatchEvent(new Event('eip6963:requestProvider'));
  const req=(method,params)=>prov.request(params?{method,params}:{method});
- const btns=P.txs.map((t,i)=>{const b=document.createElement('button');b.textContent=(i+1)+'. '+t.label;b.disabled=true;$('b').appendChild(b);
-  const d=document.createElement('details');d.innerHTML='<summary></summary><code></code>';d.firstChild.textContent='to '+t.to+(NAMES[t.to.toLowerCase()]?' ('+NAMES[t.to.toLowerCase()]+')':'')+', '+(t.data.length-2)/2+' bytes';d.lastChild.textContent=t.data;$('b').appendChild(d);return b});
- async function wait(i,h){log((i+1)+': waiting for https://etherscan.io/tx/'+h);let r=null;
+ const mk=(t,label,box)=>{const b=document.createElement('button');b.textContent=label;b.disabled=true;box.appendChild(b);
+  const d=document.createElement('details');d.innerHTML='<summary></summary><code></code>';d.firstChild.textContent='to '+t.to+(NAMES[t.to.toLowerCase()]?' ('+NAMES[t.to.toLowerCase()]+')':'')+', '+(t.data.length-2)/2+' bytes'+(t.gas?', gas limit '+parseInt(t.gas,16):'');d.lastChild.textContent=t.data;box.appendChild(d);return b};
+ const btns=P.txs.map((t,i)=>mk(t,(i+1)+'. '+t.label,$('b')));
+ const cbox=document.createElement('div');cbox.style.display='none';cbox.innerHTML='<p class="bad">A step failed or was refused. Use these only to remove the approval and the adapter authorisation; each one is safe on its own.</p>';$('b').after(cbox);
+ const cbtns=CL.map((t,j)=>mk(t,t.label,cbox));
+ function halt(m){halted=true;btns.forEach(x=>x.disabled=true);log('STOP: '+m);if(CL.length&&Object.keys(sent).length){cbox.style.display='';cbtns.forEach((b,j)=>{if(!sent['c'+j])b.disabled=false})}}
+ async function guard(t){   // throws with the reason if this send must not happen now
+  if(ageNow()>MAXAGE)throw new Error('the simulation is now older than '+MAXAGE/60+' minutes; ask DeFi Execution for a rebuild');
+  const ch=await req('eth_chainId');if(ch!=='0x1')throw new Error('wallet is on chain '+parseInt(ch,16)+', not Ethereum mainnet');
+  const a=await req('eth_accounts');if(!a||!a[0]||a[0].toLowerCase()!==W)throw new Error('wallet account is no longer '+P.from);
+  for(const c of (t.pre||[])){let r;try{r=await req('eth_call',[{to:c.to,data:c.data},'latest'])}catch(e){throw new Error('cannot check "'+c.why+'": '+(e.message||e))}
+   if(typeof r!=='string'||r.toLowerCase()!==c.expect.toLowerCase())throw new Error('on-chain check failed: expected "'+c.why+'"')}}
+ async function send(t,k){   // k = key in sent; returns hash or null
+  try{await guard(t)}catch(e){return {stop:e.message||String(e)}}
+  sent[k]='pending';save();
+  try{const tx={from:acct,to:t.to,data:t.data,value:'0x0',chainId:'0x1'};if(t.gas)tx.gas=t.gas;const h=await req('eth_sendTransaction',[tx]);sent[k]=h;save();return {h}}
+  catch(e){delete sent[k];save();return {err:e.message||String(e)}}}
+ async function wait(lbl,h,b){log(lbl+': waiting for https://etherscan.io/tx/'+h);let r=null;
   while(!r){await sleep(4000);try{r=await req('eth_getTransactionReceipt',[h])}catch(e){}}
-  if(r.status!=='0x1'){log((i+1)+': FAILED on chain (status '+r.status+'). Stop here.');return false}
-  log((i+1)+': confirmed in block '+parseInt(r.blockNumber,16));btns[i].classList.add('done');return true}
- async function resume(){for(let i=0;i<btns.length;i++){
-  if(sent[i]){btns[i].disabled=true;log((i+1)+': already sent from this browser');if(!await wait(i,sent[i]))return;continue}
-  btns[i].disabled=false;return}log('All done.')}
- btns.forEach((b,i)=>b.onclick=async()=>{btns.forEach(x=>x.disabled=true);let h;
-  try{const t=P.txs[i];const tx={from:acct,to:t.to,data:t.data,value:'0x0'};if(t.gas)tx.gas=t.gas;h=await req('eth_sendTransaction',[tx])}
-  catch(e){log((i+1)+': not sent: '+(e.message||e));b.disabled=false;return}
-  sent[i]=h;localStorage.setItem(KEY,JSON.stringify(sent));log((i+1)+': sent');
-  if(await wait(i,h)){if(btns[i+1])btns[i+1].disabled=false;else log('All done.')}});
+  if(r.status!=='0x1'){log(lbl+': FAILED on chain (status '+r.status+').');return false}
+  log(lbl+': confirmed in block '+parseInt(r.blockNumber,16));b.classList.add('done');return true}
+ async function resume(){
+  for(let j=0;j<CL.length;j++)if(sent['c'+j]){halted=true;if(sent['c'+j]==='pending'){log('Cleanup '+(j+1)+': was being signed when the page closed; check Fordefi/Etherscan.')}else await wait('Cleanup '+(j+1),sent['c'+j],cbtns[j])}
+  for(let i=0;i<btns.length;i++){
+   if(sent[i]==='pending'){halt('step '+(i+1)+' was being signed when this page closed. Check Fordefi and Etherscan before doing anything else, then ask DeFi Execution.');return}
+   if(sent[i]){log((i+1)+': already sent from this browser');if(!await wait(String(i+1),sent[i],btns[i])){halt('step '+(i+1)+' failed on chain.');return}continue}
+   if(halted){halt('a cleanup was already sent from this browser.');return}
+   btns[i].disabled=false;return}
+  log('All done.')}
+ btns.forEach((b,i)=>b.onclick=async()=>{btns.forEach(x=>x.disabled=true);const r=await send(P.txs[i],i);
+  if(r.stop){halt(r.stop);return}
+  if(r.err){log((i+1)+': not sent: '+r.err);b.disabled=false;return}
+  log((i+1)+': sent');
+  if(!await wait(String(i+1),r.h,b)){halt('step '+(i+1)+' failed on chain.');return}
+  if(btns[i+1])btns[i+1].disabled=false;else log('All done.')});
+ cbtns.forEach((b,j)=>b.onclick=async()=>{b.disabled=true;const r=await send(CL[j],'c'+j);
+  if(r.stop){log('Cleanup '+(j+1)+' refused: '+r.stop);b.disabled=false;return}
+  if(r.err){log('Cleanup '+(j+1)+': not sent: '+r.err);b.disabled=false;return}
+  await wait('Cleanup '+(j+1),r.h,b)});
  $('c').disabled=false;
  $('c').onclick=async()=>{$('c').disabled=true;window.dispatchEvent(new Event('eip6963:requestProvider'));await sleep(300);
   const fd=found.find(d=>/fordefi/i.test((d.info.name||'')+(d.info.rdns||'')));
